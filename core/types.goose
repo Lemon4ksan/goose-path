@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lemon4ksan
 
-// Core error types, confinement modes, zero-copy spans, and bounded buffer helpers for goose-path.
+// Core error types, confinement modes, zero-copy spans, SWAR helpers, and bounded buffer utilities for goose-path.
 namespace goose_path;
 
 import std;
@@ -78,10 +78,95 @@ checkfree inline fn span_slice(buf: const u8[:], sp: StrSpan) -> const u8[:] {
     return buf[off..end];
 }
 
-// ASCII lowercase conversion for case-insensitive device name matching.
-checkfree inline fn ascii_lower(c: u8) -> u8 {
-    if c >= 'A' && c <= 'Z' { return c + 32; }
-    return c;
+checkfree inline fn gp_read_le_u64(data: const u8[:], offset: i64) -> u64 {
+    guard offset >= 0 && offset <= data.len - 8 else { return 0; }
+    let s = data[offset..offset + 8];
+    return s[0]
+        | ((s[1] as u64) << 8)
+        | ((s[2] as u64) << 16)
+        | ((s[3] as u64) << 24)
+        | ((s[4] as u64) << 32)
+        | ((s[5] as u64) << 40)
+        | ((s[6] as u64) << 48)
+        | ((s[7] as u64) << 56);
+}
+
+// 64-bit SWAR exact per-byte equality mask (sets 0x80 in each matching byte with zero inter-byte borrow).
+checkfree inline fn gp_swar_eq_mask(w: u64, b: u8) -> u64 {
+    let x = w ^ (0x0101010101010101 * (b as u64));
+    return (~(((x & 0x7F7F7F7F7F7F7F7F) + 0x7F7F7F7F7F7F7F7F) | x)) & 0x8080808080808080;
+}
+
+// Returns true iff every byte in `w` lies in printable ASCII `0x20..0x7E` (no C0, DEL, or >= 0x80).
+checkfree inline fn gp_swar_is_clean_ascii(w: u64) -> bool {
+    return ((w | (w - 0x2020202020202020) | (w + 0x0101010101010101)) & 0x8080808080808080) == 0;
+}
+
+// Returns true iff all 8 bytes in `w` are printable ASCII `0x20..0x7E` excluding '/', '\', and ':'.
+checkfree inline fn gp_swar_is_clean_vfs_seg(w: u64) -> bool {
+    if !gp_swar_is_clean_ascii(w) { return false; }
+    let bad = gp_swar_eq_mask(w, '/') | gp_swar_eq_mask(w, '\\') | gp_swar_eq_mask(w, ':');
+    return bad == 0;
+}
+
+// Scans `s[start..end]` forward using 64-bit SWAR for byte `needle`, returning its index or -1.
+checkfree inline fn gp_find_byte_swar(s: const u8[:], start: i64, end: i64, needle: u8) -> i64 {
+    let n = if end < s.len { end } else { s.len };
+    guard start >= 0 && start <= n else { return -1; }
+    var i = start;
+    while i + 8 <= n {
+        let hit = gp_swar_eq_mask(gp_read_le_u64(s, i), needle);
+        if hit != 0 {
+            return i + (ctz(hit) >> 3);
+        }
+        i += 8;
+    }
+    while i >= 0 && i < n {
+        if s[i] == needle { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+// Scans `s[0..end]` backward using 64-bit SWAR for byte `needle`, returning its index or -1.
+checkfree inline fn gp_rfind_byte_swar(s: const u8[:], end: i64, needle: u8) -> i64 {
+    let n = if end < s.len { end } else { s.len };
+    guard n > 0 else { return -1; }
+    var i = n;
+    while i >= 8 {
+        let chunk_start = i - 8;
+        let hit = gp_swar_eq_mask(gp_read_le_u64(s, chunk_start), needle);
+        if hit != 0 {
+            return chunk_start + (7 - (clz(hit) >> 3));
+        }
+        i = chunk_start;
+    }
+    while i > 0 {
+        let prev = i - 1;
+        if s[prev] == needle { return prev; }
+        i = prev;
+    }
+    return -1;
+}
+
+// Scans `s` forward using 64-bit SWAR for the earliest occurrence of either `b0` or `b1`, or -1.
+checkfree inline fn gp_find_pair_swar(s: const u8[:], b0: u8, b1: u8) -> i64 {
+    let n = s.len;
+    var i: i64 = 0;
+    while i + 8 <= n {
+        let w = gp_read_le_u64(s, i);
+        let hit = gp_swar_eq_mask(w, b0) | gp_swar_eq_mask(w, b1);
+        if hit != 0 {
+            return i + (ctz(hit) >> 3);
+        }
+        i += 8;
+    }
+    while i >= 0 && i < n {
+        let c = s[i];
+        if c == b0 || c == b1 { return i; }
+        i += 1;
+    }
+    return -1;
 }
 
 checkfree inline fn gp_buf_push_u8<B>(out: B&, b: u8) -> bool {

@@ -14,42 +14,39 @@ import .rules;
 // Example:
 //   trim_utf8_cap("hello", 3) -> 3
 checkfree fn trim_utf8_cap(s: const u8[:], max_bytes: i64) -> i64 {
+    let n = s.len;
     guard max_bytes > 0 else { return 0; }
-    if s.len <= max_bytes { return s.len; }
+    if n <= max_bytes { return n; }
     var lim = max_bytes;
-    while lim > 0 && lim < s.len && (s[lim] & 0xC0) == 0x80 {
-        lim = lim - 1;
+    while lim > 0 && lim < n && (s[lim] & 0xC0) == 0x80 {
+        lim -= 1;
     }
     return lim;
 }
 
 checkfree fn extract_raw_basename(raw: const u8[:]) -> const u8[:] {
-    var last_sep: i64 = -1;
-    for i in raw.len {
-        if raw[i] == '/' || raw[i] == '\\' {
-            last_sep = i;
+    let n = raw.len;
+    var i = n;
+    while i > 0 {
+        let prev = i - 1;
+        if (PATH_CHAR_LUT[raw[prev]] & CH_SEP) != 0 {
+            let start = prev + 1;
+            guard start >= 0 && start <= n else { return ""; }
+            return raw[start..];
         }
-    }
-    if last_sep >= 0 {
-        let start = last_sep + 1;
-        guard start >= 0 && start <= raw.len else { return ""; }
-        return raw[start..];
+        i = prev;
     }
     return raw;
 }
 
 checkfree fn preserve_truncated_ext(base: const u8[:], clean: u8[..256]&) {
-    var last_dot: i64 = -1;
-    for i in base.len {
-        if base[i] == '.' {
-            last_dot = i;
-        }
-    }
-    guard last_dot > 0 && last_dot < base.len && base.len - last_dot <= 16 else { return; }
+    let n = base.len;
+    let last_dot = gp_rfind_byte_swar(base, n, '.');
+    guard last_dot > 0 && last_dot < n && n - last_dot <= 16 else { return; }
     var ext_clean: u8[..16] = [];
     let tail = base[last_dot..];
     for b in tail {
-        if ext_clean.len < 16 && !is_windows_forbidden_char(b) {
+        if ext_clean.len < 16 && (PATH_CHAR_LUT[b] & CH_WIN_FORBIDDEN) == 0 {
             ext_clean.push(b);
         }
     }
@@ -68,7 +65,7 @@ checkfree fn filter_download_chars(base: const u8[:], clean: u8[..256]&) {
             truncated = true;
             break;
         }
-        if !is_windows_forbidden_char(b) {
+        if (PATH_CHAR_LUT[b] & CH_WIN_FORBIDDEN) == 0 {
             clean.push(b);
         }
     }
@@ -82,19 +79,34 @@ checkfree fn filter_download_chars(base: const u8[:], clean: u8[..256]&) {
 // Defense(hidden-dotfile): Strips leading and trailing dots and spaces from sanitized download basenames.
 // Cost: crafted downloads could create hidden dotfiles like ".bashrc" on POSIX or trigger trailing-dot stripping on Windows.
 checkfree fn trim_dots_and_spaces(buf: const u8[:]) -> const u8[:] {
+    let n = buf.len;
     var s: i64 = 0;
-    var e = buf.len;
-    while s < e && s < buf.len && (buf[s] == ' ' || buf[s] == '.') {
-        s = s + 1;
+    var e = n;
+    while s >= 0 && s < e && s < n && (PATH_CHAR_LUT[buf[s]] & CH_DOT_OR_SPACE) != 0 {
+        s += 1;
     }
-    while e > s && e <= buf.len && (buf[e - 1] == ' ' || buf[e - 1] == '.') {
-        e = e - 1;
+    while e > s && e <= n && (PATH_CHAR_LUT[buf[e - 1]] & CH_DOT_OR_SPACE) != 0 {
+        e -= 1;
     }
-    guard s >= 0 && s <= e && e <= buf.len else { return ""; }
+    guard s >= 0 && s <= e && e <= n else { return ""; }
     return buf[s..e];
 }
 
+checkfree fn is_already_clean_filename(raw: const u8[:]) -> bool {
+    let n = raw.len;
+    guard n > 0 && n <= 254 else { return false; }
+    guard (PATH_CHAR_LUT[raw[0]] & CH_DOT_OR_SPACE) == 0 else { return false; }
+    guard (PATH_CHAR_LUT[raw[n - 1]] & CH_DOT_OR_SPACE) == 0 else { return false; }
+    var mask: u8 = 0;
+    for b in raw {
+        mask |= PATH_CHAR_LUT[b];
+    }
+    guard (mask & CH_WIN_FORBIDDEN) == 0 else { return false; }
+    return !is_windows_reserved(raw);
+}
+
 // Sanitizes an untrusted filename for local download storage.
+// Fast-paths already-clean filenames with a single branchless LUT pass and zero scratch buffer copy.
 // Strips directory prefixes, control/Windows-forbidden chars, leading/trailing dots and spaces,
 // preserves file extensions within the 255-byte cap on UTF-8 boundaries, and prefixes Windows
 // reserved device stems (`CON`, `PRN`, `LPT1`, etc.) with `_`. Falls back to `"download"`.
@@ -104,6 +116,10 @@ checkfree fn trim_dots_and_spaces(buf: const u8[:]) -> const u8[:] {
 //   "C:\\evil\\..\\. " -> "download"
 fn sanitize_filename<B>(raw: const u8[:], out: B&) -> Error {
     if out.len > 0 { out.clear(); }
+    if is_already_clean_filename(raw) {
+        guard gp_buf_append(out, raw) else { return Error.BufferTooSmall; }
+        return Error.Ok;
+    }
     var committed = false;
     defer if !committed { out.clear(); };
 

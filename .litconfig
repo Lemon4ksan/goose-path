@@ -8,4 +8,4 @@ src_dir = .
 tests_dir = tests
 jobs = auto
 timeout = 120
-exclude = vendor/, tools/, examples/, .gemini/
+exclude = vendor/, tools/, examples/, bench/, .gemini/

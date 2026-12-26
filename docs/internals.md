@@ -16,7 +16,7 @@ None.
 
 ### `core/download.goose`
 
-[`core/download.goose:82`](../core/download.goose#L82) (`hidden-dotfile`)
+[`core/download.goose:79`](../core/download.goose#L79) (`hidden-dotfile`)
 
 Strips leading and trailing dots and spaces from sanitized download basenames.
 
@@ -25,7 +25,7 @@ trigger trailing-dot stripping on Windows.
 
 ### `core/normalize.goose`
 
-[`core/normalize.goose:396`](../core/normalize.goose#L396) (`symlink-confinement`)
+[`core/normalize.goose:467`](../core/normalize.goose#L467) (`symlink-confinement`)
 
 Rejects absolute targets and base_dir roots before combining and strictly
 normalizes inside the virtual root.
@@ -35,7 +35,7 @@ escape the extraction root.
 
 ### `core/rules.goose`
 
-[`core/rules.goose:97`](../core/rules.goose#L97) (`windows-dos-devices`)
+[`core/rules.goose:110`](../core/rules.goose#L110) (`windows-dos-devices`)
 
 Strips trailing dots and spaces from both the segment and stem before checking
 DOS device names including superscript COM/LPT variants.
@@ -43,7 +43,7 @@ DOS device names including superscript COM/LPT variants.
 Cost: writing to files like "CON .txt" or "COM¹.log" on Windows redirects I/O to
 device handles or fails open.
 
-[`core/rules.goose:197`](../core/rules.goose#L197) (`ntfs-ads-and-trailing`)
+[`core/rules.goose:227`](../core/rules.goose#L227) (`ntfs-ads-and-trailing`)
 
 Rejects colons, NTFS forbidden chars, and trailing dots or spaces on every
 output segment.
@@ -53,7 +53,7 @@ such as file.txt:Zone.Identifier.
 
 ### `core/types.goose`
 
-[`core/types.goose:102`](../core/types.goose#L102) (`bounds-overflow`)
+[`core/types.goose:187`](../core/types.goose#L187) (`bounds-overflow`)
 
 Compares s.len against out.cap - out.len before appending into fixed buffers.
 
@@ -63,7 +63,7 @@ Cost: signed i64 overflow or fixed-buffer push abort on oversized slice appends.
 
 ### `core/normalize.goose`
 
-[`core/normalize.goose:156`](../core/normalize.goose#L156) (`confined-rollback`)
+[`core/normalize.goose:203`](../core/normalize.goose#L203) (`confined-rollback`)
 
 Uses defer rollback so any traversal escape, forbidden byte, or capacity failure
 leaves out empty.
@@ -71,7 +71,7 @@ leaves out empty.
 Cost: callers reading partial output after ignoring an error could open an
 unverified prefix path.
 
-[`core/normalize.goose:259`](../core/normalize.goose#L259) (`parent-dotdot-order`)
+[`core/normalize.goose:323`](../core/normalize.goose#L323) (`parent-dotdot-order`)
 
 Emits non-collapsible leading ".." segments directly without pushing them onto
 seg_starts so subsequent ".." segments never pop them or drop trailing escapes.

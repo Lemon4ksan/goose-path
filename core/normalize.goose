@@ -9,26 +9,25 @@ import std;
 import .types;
 import .rules;
 
+checkfree inline fn trim_trailing_slashes(p: const u8[:]) -> i64 {
+    let n = p.len;
+    var end = n;
+    while end > 1 && p[end - 1] == '/' {
+        end -= 1;
+    }
+    return end;
+}
+
 // Returns the directory portion of a slash-separated virtual path (matching POSIX dirname rules).
 //
 // Example:
 //   "a/b/c.js" -> "a/b", "/a" -> "/", "file.js" -> ".", "" -> "."
 checkfree fn dirname(p: const u8[:]) -> const u8[:] {
     guard p.len > 0 else { return "."; }
-    var end = p.len;
-    while end > 1 && end <= p.len && p[end - 1] == '/' {
-        end = end - 1;
-    }
-    guard end >= 1 && end <= p.len else { return "."; }
-    var i = end - 1;
-    while i >= 0 && i < p.len {
-        if p[i] == '/' {
-            if i == 0 { return "/"; }
-            return p[..i];
-        }
-        i = i - 1;
-    }
-    if p[0] == '/' { return "/"; }
+    let end = trim_trailing_slashes(p);
+    let slash = gp_rfind_byte_swar(p, end, '/');
+    if slash == 0 { return "/"; }
+    if slash > 0 && slash <= p.len { return p[..slash]; }
     return ".";
 }
 
@@ -38,20 +37,14 @@ checkfree fn dirname(p: const u8[:]) -> const u8[:] {
 //   "a/b/c.js" -> "c.js", "a/b/" -> "b", "/" -> "/", "" -> ""
 checkfree fn basename(p: const u8[:]) -> const u8[:] {
     guard p.len > 0 else { return ""; }
-    var end = p.len;
-    while end > 1 && end <= p.len && p[end - 1] == '/' {
-        end = end - 1;
-    }
+    let end = trim_trailing_slashes(p);
     guard end >= 1 && end <= p.len else { return ""; }
     if end == 1 && p[0] == '/' { return "/"; }
-    var i = end - 1;
-    while i >= 0 && i < p.len {
-        if p[i] == '/' {
-            let start = i + 1;
-            guard start >= 0 && start <= end else { return ""; }
-            return p[start..end];
-        }
-        i = i - 1;
+    let slash = gp_rfind_byte_swar(p, end, '/');
+    if slash >= 0 {
+        let start = slash + 1;
+        guard start >= 0 && start <= end else { return ""; }
+        return p[start..end];
     }
     return p[..end];
 }
@@ -62,13 +55,11 @@ checkfree fn basename(p: const u8[:]) -> const u8[:] {
 //   "dir/file.tar.gz" -> ".gz", ".gitignore" -> "", "README" -> ""
 checkfree fn extname(p: const u8[:]) -> const u8[:] {
     let base = basename(p);
-    guard base.len > 1 else { return ""; }
-    var i = base.len - 1;
-    while i > 0 && i < base.len {
-        if base[i] == '.' {
-            return base[i..];
-        }
-        i = i - 1;
+    let n = base.len;
+    guard n > 1 else { return ""; }
+    let dot = gp_rfind_byte_swar(base, n, '.');
+    if dot > 0 && dot < n {
+        return base[dot..];
     }
     return "";
 }
@@ -81,13 +72,21 @@ checkfree fn ends_with_ascii(p: const u8[:], suffix: const u8[:]) -> bool {
     return p[start..] == suffix;
 }
 
-checkfree fn pop_segment<B>(seg_starts: i64[..128]&, out: B&) -> bool {
-    guard seg_starts.len > 0 else { return false; }
-    let top = seg_starts.len - 1;
-    guard top >= 0 && top < seg_starts.len else { return false; }
-    let prev = seg_starts[top];
-    seg_starts.pop();
-    gp_buf_truncate(out, prev);
+// Pops the last appended segment from `out` in place using only a depth counter (zero stack array).
+checkfree fn pop_segment<B>(depth: i64&, is_abs: bool, out: B&) -> bool {
+    guard depth > 0 else { return false; }
+    depth -= 1;
+    var k = out.len;
+    while k > 0 && k <= out.len && out[k - 1] != '/' {
+        k -= 1;
+    }
+    var target: i64 = 0;
+    if k == 1 && is_abs {
+        target = 1;
+    } else if k > 0 {
+        target = k - 1;
+    }
+    gp_buf_truncate(out, target);
     return true;
 }
 
@@ -95,58 +94,106 @@ checkfree fn push_segment<B>(
     seg:        const u8[:],
     max_len:    u32,
     need_slash: bool,
-    seg_starts: i64[..128]&,
+    depth:      i64&,
     out:        B&,
 ) -> Error {
-    guard seg_starts.len < MAX_DEPTH else { return Error.NestingTooDeep; }
+    guard depth < MAX_DEPTH else { return Error.NestingTooDeep; }
     let add_len = (seg.len as u64) + (if need_slash { 1 } else { 0 });
     guard (out.len as u64) + add_len <= max_len else { return Error.PathTooLong; }
-    let mark = out.len;
     if need_slash {
         guard gp_buf_push(out, '/') else { return Error.BufferTooSmall; }
     }
     guard gp_buf_append(out, seg) else { return Error.BufferTooSmall; }
-    seg_starts.push(mark);
+    depth += 1;
     return Error.Ok;
 }
 
 checkfree fn scan_confined_segment(src: const u8[:], idx: i64&) -> const u8[:], Error {
+    let n = src.len;
     var i = idx;
-    while i >= 0 && i < src.len && src[i] == '/' {
-        i = i + 1;
+    while i >= 0 && i < n && src[i] == '/' {
+        i += 1;
     }
-    if i < 0 || i >= src.len {
-        idx = src.len;
+    if i < 0 || i >= n {
+        idx = n;
         return "", Error.Ok;
     }
     let start = i;
-    while i < src.len && src[i] != '/' {
-        let c = src[i];
-        if is_control_byte(c) { return "", Error.ControlByte; }
-        if c == '\\' || c == ':' { return "", Error.ForbiddenChar; }
-        i = i + 1;
+    while i >= 0 && i < n && (PATH_CHAR_LUT[src[i]] & CH_VFS_BAD) == 0 {
+        i += 1;
+    }
+    if i >= 0 && i < n && src[i] != '/' {
+        let err = if (PATH_CHAR_LUT[src[i]] & CH_CTL) != 0 {
+            Error.ControlByte
+        } else {
+            Error.ForbiddenChar
+        };
+        return "", err;
     }
     idx = i;
-    guard start <= i && i <= src.len else { return "", Error.InvalidPath; }
+    guard start <= i && i <= n else { return "", Error.InvalidPath; }
     return src[start..i], Error.Ok;
 }
 
 checkfree fn apply_confined_segment<B>(
-    seg:        const u8[:],
-    max_len:    u32,
-    seg_starts: i64[..128]&,
-    out:        B&,
+    seg:     const u8[:],
+    max_len: u32,
+    depth:   i64&,
+    out:     B&,
 ) -> Error {
     if seg.len == 1 && seg[0] == '.' { return Error.Ok; }
     if seg.len == 2 && seg[0] == '.' && seg[1] == '.' {
-        guard pop_segment(seg_starts, out) else { return Error.TraversalEscape; }
+        guard pop_segment(depth, false, out) else { return Error.TraversalEscape; }
         return Error.Ok;
     }
     guard !is_windows_reserved(seg) else { return Error.ReservedName; }
-    return push_segment(seg, max_len, out.len > 0, seg_starts, out);
+    return push_segment(seg, max_len, out.len > 0, depth, out);
+}
+
+fn normalize_confined_from<B>(
+    src:       const u8[:],
+    start_idx: i64,
+    init_dep:  i64,
+    max_len:   u32,
+    out:       B&,
+) -> Error {
+    var depth = init_dep;
+    let n = src.len;
+    var i = start_idx;
+    while i < n {
+        let seg, serr = scan_confined_segment(src, i);
+        guard serr == Error.Ok else { return serr; }
+        if seg.len == 0 { break; }
+        let aerr = apply_confined_segment(seg, max_len, depth, out);
+        guard aerr == Error.Ok else { return aerr; }
+    }
+    guard out.len > 0 else { return Error.InvalidPath; }
+    return Error.Ok;
+}
+
+// Scans the maximal clean canonical prefix of `src`, returning `(resume_idx, depth)` with zero stack arrays.
+// Returns `(src.len, depth)` when the entire path is already canonical.
+checkfree fn scan_canonical_prefix(src: const u8[:]) -> i64, i64 {
+    let n = src.len;
+    var seg_start: i64 = 0;
+    var depth:     i64 = 0;
+    while seg_start < n {
+        let end = scan_safe_seg_end(src, seg_start, n);
+        if end <= seg_start || end > n || depth >= MAX_DEPTH {
+            return seg_start, depth;
+        }
+        if is_dot_or_reserved(src[seg_start..end]) {
+            return seg_start, depth;
+        }
+        depth += 1;
+        seg_start = end + 1;
+    }
+    return n, depth;
 }
 
 // Normalizes slash-separated segments in `src` strictly inside a virtual root.
+// Single-pass delayed materialization with zero stack array overhead: canonical paths perform one
+// SWAR+LUT scan and one buffer append; dirty paths bulk-copy their clean prefix once and resume.
 // Rejects '..' escapes above root, backslashes, colons/ADS, control bytes, and Windows devices.
 // Clears `out` on error.
 //
@@ -161,19 +208,34 @@ fn normalize_confined<B>(
     out:     B&,
 ) -> Error {
     if out.len > 0 { out.clear(); }
+    let n = src.len;
+    guard n > 0 else { return Error.InvalidPath; }
+
+    var resume_idx: i64 = 0;
+    var init_depth: i64 = 0;
+    if (n as u64) <= max_len
+        && (PATH_CHAR_LUT[src[0]] & CH_SEP) == 0
+        && src[0] != '.'
+        && src[n - 1] != '/' {
+        let r_idx, dep = scan_canonical_prefix(src);
+        if r_idx >= n {
+            guard gp_buf_append(out, src) else { return Error.BufferTooSmall; }
+            return Error.Ok;
+        }
+        resume_idx = r_idx;
+        init_depth = dep;
+    }
+
     var committed = false;
     defer if !committed { out.clear(); };
 
-    var seg_starts: i64[..128] = [];
-    var i:          i64        = 0;
-    while i < src.len {
-        let seg, serr = scan_confined_segment(src, i);
-        guard serr == Error.Ok else { return serr; }
-        if seg.len == 0 { break; }
-        let aerr = apply_confined_segment(seg, max_len, seg_starts, out);
-        guard aerr == Error.Ok else { return aerr; }
+    if resume_idx > 1 && resume_idx <= n {
+        guard gp_buf_append(out, src[..resume_idx - 1]) else {
+            return Error.BufferTooSmall;
+        }
     }
-    guard out.len > 0 else { return Error.InvalidPath; }
+    let err = normalize_confined_from(src, resume_idx, init_depth, max_len, out);
+    guard err == Error.Ok else { return err; }
     committed = true;
     return Error.Ok;
 }
@@ -190,35 +252,36 @@ checkfree fn emit_parent_segment<B>(max_len: u32, out: B&) -> Error {
 }
 
 checkfree fn scan_posix_segment(input: const u8[:], idx: i64&) -> const u8[:], Error {
+    let n = input.len;
     var i = idx;
-    while i >= 0 && i < input.len && (input[i] == '/' || input[i] == '\\') {
-        i = i + 1;
+    while i >= 0 && i < n && (PATH_CHAR_LUT[input[i]] & CH_SEP) != 0 {
+        i += 1;
     }
-    if i < 0 || i >= input.len {
-        idx = input.len;
+    if i < 0 || i >= n {
+        idx = n;
         return "", Error.Ok;
     }
     let start = i;
-    while i < input.len && input[i] != '/' && input[i] != '\\' {
+    while i < n && (PATH_CHAR_LUT[input[i]] & CH_SEP) == 0 {
         guard input[i] != 0 else { return "", Error.ControlByte; }
-        i = i + 1;
+        i += 1;
     }
     idx = i;
-    guard start <= i && i <= input.len else { return "", Error.InvalidPath; }
+    guard start <= i && i <= n else { return "", Error.InvalidPath; }
     return input[start..i], Error.Ok;
 }
 
 checkfree fn apply_posix_segment<B>(
-    seg:        const u8[:],
-    mode:       ConfineMode,
-    is_abs:     bool,
-    max_len:    u32,
-    seg_starts: i64[..128]&,
-    out:        B&,
+    seg:     const u8[:],
+    mode:    ConfineMode,
+    is_abs:  bool,
+    max_len: u32,
+    depth:   i64&,
+    out:     B&,
 ) -> Error {
     if seg.len == 1 && seg[0] == '.' { return Error.Ok; }
     if seg.len == 2 && seg[0] == '.' && seg[1] == '.' {
-        if pop_segment(seg_starts, out) { return Error.Ok; }
+        if pop_segment(depth, is_abs, out) { return Error.Ok; }
         guard mode == ConfineMode.AllowParent && !is_abs else {
             return Error.TraversalEscape;
         }
@@ -226,7 +289,7 @@ checkfree fn apply_posix_segment<B>(
     }
     guard !has_windows_drive_prefix(seg) else { return Error.ForbiddenChar; }
     let need_slash = out.len > 0 && !(is_abs && out.len == 1);
-    return push_segment(seg, max_len, need_slash, seg_starts, out);
+    return push_segment(seg, max_len, need_slash, depth, out);
 }
 
 fn normalize_posix_loop<B>(
@@ -236,13 +299,14 @@ fn normalize_posix_loop<B>(
     max_len: u32,
     out:     B&,
 ) -> Error {
-    var seg_starts: i64[..128] = [];
-    var i:          i64        = 0;
-    while i < input.len {
+    var depth: i64 = 0;
+    let n = input.len;
+    var i: i64 = 0;
+    while i < n {
         let seg, serr = scan_posix_segment(input, i);
         guard serr == Error.Ok else { return serr; }
         if seg.len == 0 { break; }
-        let aerr = apply_posix_segment(seg, mode, is_abs, max_len, seg_starts, out);
+        let aerr = apply_posix_segment(seg, mode, is_abs, max_len, depth, out);
         guard aerr == Error.Ok else { return aerr; }
     }
     return Error.Ok;
@@ -290,15 +354,6 @@ fn normalize<B>(
     return Error.Ok;
 }
 
-checkfree fn find_byte_before(s: const u8[:], limit: i64, needle: u8) -> i64 {
-    let lim = if limit < s.len { limit } else { s.len };
-    guard lim >= 0 else { return 0; }
-    for i in lim {
-        if s[i] == needle { return i; }
-    }
-    return lim;
-}
-
 checkfree fn extract_suffix_span(
     raw:   const u8[:],
     delim: i64,
@@ -316,6 +371,30 @@ checkfree fn extract_suffix_span(
     return StrSpan { off: off as! u32, len: len as! u32 }, Error.Ok;
 }
 
+checkfree fn split_asset_parts(raw: const u8[:], first_delim: i64) -> AssetParts, i64, Error {
+    var parts = AssetParts { .. };
+    let n = raw.len;
+    guard first_delim >= 0 && first_delim < n else {
+        return parts, n, Error.Ok;
+    }
+    if raw[first_delim] == '#' {
+        let f_span, ferr = extract_suffix_span(raw, first_delim, n);
+        guard ferr == Error.Ok else { return AssetParts { .. }, 0, ferr; }
+        parts.frag = f_span;
+        return parts, first_delim, Error.Ok;
+    }
+    let found_hash = gp_find_byte_swar(raw, first_delim + 1, n, '#');
+    let frag_pos = if found_hash >= 0 { found_hash } else { n };
+    let f_span, ferr = extract_suffix_span(raw, frag_pos, n);
+    guard ferr == Error.Ok else { return AssetParts { .. }, 0, ferr; }
+    parts.frag = f_span;
+
+    let q_span, qerr = extract_suffix_span(raw, first_delim, frag_pos);
+    guard qerr == Error.Ok else { return AssetParts { .. }, 0, qerr; }
+    parts.query = q_span;
+    return parts, first_delim, Error.Ok;
+}
+
 // Normalizes a manifest asset path: strips leading '/' and './', splits '?query' and '#fragment',
 // resolves internal '..' strictly within VFS root, and writes the relative path into `out_path`.
 //
@@ -327,25 +406,21 @@ fn normalize_asset<B>(
     max_len:  u32,
     out_path: B&,
 ) -> AssetParts, Error {
-    var parts = AssetParts { .. };
     if out_path.len > 0 { out_path.clear(); }
-    guard raw.len > 0 else { return parts, Error.InvalidPath; }
-    guard (raw.len as u64) <= 0xFFFFFFFF else { return parts, Error.PathTooLong; }
+    guard raw.len > 0 else { return AssetParts { .. }, Error.InvalidPath; }
+    guard (raw.len as u64) <= 0xFFFFFFFF else { return AssetParts { .. }, Error.PathTooLong; }
 
-    let frag_pos = find_byte_before(raw, raw.len, '#');
-    let f_span, ferr = extract_suffix_span(raw, frag_pos, raw.len);
-    guard ferr == Error.Ok else { return AssetParts { .. }, ferr; }
-    parts.frag = f_span;
-
-    let query_pos = find_byte_before(raw, frag_pos, '?');
-    let q_span, qerr = extract_suffix_span(raw, query_pos, frag_pos);
-    guard qerr == Error.Ok else { return AssetParts { .. }, qerr; }
-    parts.query = q_span;
-
-    guard query_pos > 0 && query_pos <= raw.len else {
+    let delim = gp_find_pair_swar(raw, '?', '#');
+    if delim < 0 {
+        let err = normalize_confined(raw, max_len, out_path);
+        return AssetParts { .. }, err;
+    }
+    let parts, path_end, serr = split_asset_parts(raw, delim);
+    guard serr == Error.Ok else { return AssetParts { .. }, serr; }
+    guard path_end > 0 && path_end <= raw.len else {
         return AssetParts { .. }, Error.InvalidPath;
     }
-    let err = normalize_confined(raw[..query_pos], max_len, out_path);
+    let err = normalize_confined(raw[..path_end], max_len, out_path);
     guard err == Error.Ok else { return AssetParts { .. }, err; }
     return parts, Error.Ok;
 }
@@ -368,12 +443,8 @@ fn normalize_import<B>(
         return normalize_confined(rel, max_len, out);
     }
 
-    var dir_end: i64 = 0;
-    for i in base_file.len {
-        if base_file[i] == '/' {
-            dir_end = i;
-        }
-    }
+    let slash = gp_rfind_byte_swar(base_file, base_file.len, '/');
+    let dir_end = if slash > 0 { slash } else { 0 };
     let dir_len = dir_end as u64;
     let need = (if dir_len > 0 { dir_len + 1 } else { 0 }) + (rel.len as u64);
     guard need <= MAX_COMBINED_BYTES else { return Error.PathTooLong; }
@@ -403,8 +474,8 @@ fn resolve_confined_link<B>(
 ) -> Error {
     if out.len > 0 { out.clear(); }
     guard target.len > 0 else { return Error.InvalidPath; }
-    guard target[0] != '/' && target[0] != '\\' else { return Error.InvalidPath; }
-    if base_dir.len > 0 && (base_dir[0] == '/' || base_dir[0] == '\\') {
+    guard (PATH_CHAR_LUT[target[0]] & CH_SEP) == 0 else { return Error.InvalidPath; }
+    if base_dir.len > 0 && (PATH_CHAR_LUT[base_dir[0]] & CH_SEP) != 0 {
         return Error.InvalidPath;
     }
 
