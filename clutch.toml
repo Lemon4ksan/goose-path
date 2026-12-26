@@ -1,0 +1,14 @@
+[build]
+max_shard_mb = 2
+coalesce_kb = 64
+jobs = 0
+lto = "none"
+
+[toolchain]
+cc = "auto"
+cc_flags = []
+ld_flags = []
+
+[profile.dev]
+"*" = { opt = "O2" }
+"goose_path*" = { opt = "O0", debug = true }
