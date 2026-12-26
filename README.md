@@ -13,7 +13,7 @@ Pure-Goose Sans-IO path confinement, normalization, symlink resolution, Windows 
 
 ```goose
 import std;
-import goose_path from "github.com/Lemon4ksan/goose-path@v0.1.0";
+import goose_path from "Lemon4ksan/goose-path@v0.1.0";
 
 fn main() {
     var out: u8[..256] = [];
